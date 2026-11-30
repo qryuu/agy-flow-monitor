@@ -38,8 +38,8 @@ const uiBuild = await esbuild.build({
 const rawJs = uiBuild.outputFiles[0].text;
 const safeJs = rawJs.replace(/<\/script/gi, "<\\/script");
 
-// Verify bundled JS syntax before embedding into HTML
-new Function(safeJs);
+// Verify bundled JS syntax before embedding into HTML (static parse without dynamic code execution)
+esbuild.transformSync(safeJs, { loader: "js", target: "es2022" });
 
 const template = fs.readFileSync(path.join(__dirname, "src", "template.html"), "utf8");
 const marker = "<!--__BUNDLE_SCRIPT__-->";

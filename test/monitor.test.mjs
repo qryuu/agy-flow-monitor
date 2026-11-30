@@ -4,9 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   clearTelemetryCaches,
   collectTelemetry,
+  createMonitorServer,
   getContextLimit,
   inspectSubagentTranscript,
   listConversations,
@@ -267,7 +271,10 @@ test("dist/app.html contains CSP meta tag, valid JS, and XSS-safe escaping & cla
   const le = html.lastIndexOf("</script>");
   assert.equal(e, le, "must have single closing </script> tag");
   const js = html.slice(s + 8, e);
-  assert.doesNotThrow(() => new Function(js), "bundled JS must parse without SyntaxError");
+  assert.doesNotThrow(
+    () => esbuild.transformSync(js, { loader: "js", target: "es2022" }),
+    "bundled JS must parse without SyntaxError"
+  );
 
   // Verify escapeHtml and clampPct behavior directly from src/app.ts
   const appSrc = fs.readFileSync(path.join(ROOT, "src", "app.ts"), "utf8");
@@ -277,4 +284,92 @@ test("dist/app.html contains CSP meta tag, valid JS, and XSS-safe escaping & cla
   assert.ok(appSrc.includes("height:${clampPct(t.height)}%"), "timeline bar height must use clampPct");
   assert.ok(appSrc.includes("escapeHtml(l.detail)"), "log detail must be escaped");
   assert.ok(appSrc.includes("escapeHtml(s.role)"), "subagent role must be escaped");
+});
+
+test("MCP server exposes open_monitor and poll_telemetry with full annotations and handles tool/resource calls", async () => {
+  clearTelemetryCaches();
+  const brain = makeTempBrain();
+  const server = createMonitorServer({ brainDir: brain, skipLocalProbe: true });
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  try {
+    const nowIso = new Date().toISOString();
+    writeTranscript(brain, "conv-mcp-tool-test", [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: nowIso,
+        content: "<USER_REQUEST>verify mcp tools</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: nowIso,
+        model: "gemini-4-neon",
+        input_tokens: 5_000,
+        cache_read_tokens: 45_000,
+        output_tokens: 150,
+      }),
+    ]);
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    // 1. tools/list: both tools present with all 4 required MCP annotation hints
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, 2);
+
+    const openMonitor = tools.find((t) => t.name === "open_monitor");
+    const pollTelemetry = tools.find((t) => t.name === "poll_telemetry");
+    assert.ok(openMonitor, "open_monitor tool must be registered");
+    assert.ok(pollTelemetry, "poll_telemetry tool must be registered");
+
+    for (const tool of [openMonitor, pollTelemetry]) {
+      assert.ok(tool.annotations, `${tool.name} must declare annotations`);
+      assert.equal(tool.annotations.readOnlyHint, true);
+      assert.equal(tool.annotations.destructiveHint, false);
+      assert.equal(tool.annotations.idempotentHint, true);
+      assert.equal(tool.annotations.openWorldHint, false);
+    }
+
+    // 2. tools/call: open_monitor
+    const openRes = await client.callTool({
+      name: "open_monitor",
+      arguments: { conversationId: "conv-mcp-tool-test" },
+    });
+    assert.ok(Array.isArray(openRes.content) && openRes.content.length > 0);
+    assert.ok(openRes.content[0].text.includes("AGY Flow Monitor"));
+    assert.equal(openRes.structuredContent.conversationId, "conv-mcp-tool-test");
+    assert.equal(openRes.structuredContent.metrics.cacheHitPct, 90);
+
+    // 3. tools/call: poll_telemetry
+    const pollRes = await client.callTool({
+      name: "poll_telemetry",
+      arguments: { conversationId: "auto" },
+    });
+    assert.ok(Array.isArray(pollRes.content) && pollRes.content.length > 0);
+    assert.equal(pollRes.structuredContent.conversationId, "conv-mcp-tool-test");
+
+    // 4. tools/call: unknown tool rejects
+    await assert.rejects(
+      () => client.callTool({ name: "non_existent_tool", arguments: {} }),
+      /Unknown tool/
+    );
+
+    // 5. resources/list & resources/read
+    const { resources } = await client.listResources();
+    assert.equal(resources.length, 1);
+    assert.equal(resources[0].uri, "ui://agy-flow-monitor/app.html");
+    const resRead = await client.readResource({ uri: resources[0].uri });
+    assert.equal(resRead.contents.length, 1);
+    assert.equal(resRead.contents[0].mimeType, "text/html;profile=mcp-app");
+  } finally {
+    await client.close();
+    await server.close();
+    fs.rmSync(brain, { recursive: true, force: true });
+  }
 });

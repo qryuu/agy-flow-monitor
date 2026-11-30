@@ -17809,7 +17809,7 @@ async function collectTelemetry(requestedConvId, options = {}) {
   telemetry.logs = recentLogs.slice(-10);
   return telemetry;
 }
-function createMonitorServer() {
+function createMonitorServer(options = {}) {
   const server = new Server(
     {
       name: "agy-flow-monitor",
@@ -17872,6 +17872,13 @@ function createMonitorServer() {
             }
           }
         },
+        annotations: {
+          title: "AGY Flow Monitor",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        },
         _meta: {
           ui: {
             resourceUri: APP_URI
@@ -17897,6 +17904,13 @@ function createMonitorServer() {
             }
           }
         },
+        annotations: {
+          title: "Poll Telemetry",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false
+        },
         _meta: {
           ui: {
             visibility: ["app"]
@@ -17909,7 +17923,7 @@ function createMonitorServer() {
     const { name, arguments: args } = request.params;
     if (name === "open_monitor" || name === "poll_telemetry") {
       const convId = typeof args?.conversationId === "string" ? args.conversationId : "auto";
-      const data = await collectTelemetry(convId);
+      const data = await collectTelemetry(convId, options);
       const summaryText = `AGY Flow Monitor | Session: ${data.conversationId ? data.conversationId.slice(0, 8) : "none"} | CTX: ${data.metrics.contextPct}% | Cache: ${data.metrics.cacheHitPct}% | TPS: ${data.metrics.tps} | Model: ${data.mainLayer.model} (${data.mainLayer.status})`;
       return {
         content: [{ type: "text", text: summaryText }],
